@@ -3,5 +3,5 @@ jax
 keras
 keras-hub
 kagglehub
-wikipedia
-ddgs
+# wikipedia
+# ddgs
