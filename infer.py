@@ -224,7 +224,7 @@ def generate_response(question):
         answer = res.get("answer", "").strip()
         
         if thought:
-            response_thought = f"**Thought:** {thought}\n"
+            response_thought = f"**Thought:** {thought}"
             stream(response_thought)
             full_response += response_thought
         if answer:
