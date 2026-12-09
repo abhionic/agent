@@ -1,6 +1,6 @@
 # Abhishek Dutta, Copyright 2026, MIT License.
 
-import streamlit as st;
+import streamlit as st
 import os; os.environ['KERAS_BACKEND'] = 'jax'
 import re; import numpy as np
 import keras; from keras import ops
