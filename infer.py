@@ -213,25 +213,22 @@ for message in st.session_state.messages:
 
 def generate_response(question):
     res = gate.answer_or_reject(question, debug=False)
-    
+
     full_response = ""
     if not res["accepted"]:
-        response_rej = f"**System Notification:** {res.get('response', 'Unable to formulate response.')}"
-        stream(response_rej)
-        full_response += response_rej
+        full_response = f"**System Notification:** {res.get('response', 'Unable to formulate response.')}"
     else:
         thought = res.get("think", "").strip()
         answer = res.get("answer", "").strip()
-        
+
+        parts = []
         if thought:
-            response_thought = f"**Thought:** {thought}"
-            stream(response_thought)
-            full_response += response_thought
+            parts.append(f"**Thought:** {thought}  ")
         if answer:
-            response_ans = f"**Answer:** {answer}"
-            stream(response_ans)
-            full_response += response_ans
-            
+            parts.append(f"\n**Answer:** {answer}")
+        full_response = "".join(parts)
+
+    stream(full_response)
     return full_response
 
 # react to user input
