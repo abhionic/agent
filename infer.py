@@ -20,7 +20,7 @@ class PhysicsOODGate:
         unk_token="<unk>",
         pad_token="<pad>",
         eos_token="<eos>",
-        end_tag="<|End|",
+        end_tag="<|End|>",
     ):
         assert model.preprocessor is not None, "Expected model.preprocessor to be attached."
         self.model = model
@@ -70,6 +70,7 @@ class PhysicsOODGate:
         return None
 
     def _preprocess_batch(self, text: str) -> tuple[dict, int]:
+        """Runs preprocessor.generate_preprocess([text]) and returns (inputs_dict, active_len)."""
         inputs = self.preprocessor.generate_preprocess([text])
         token_ids = inputs["token_ids"]
         padding_mask = inputs["padding_mask"]
@@ -83,18 +84,27 @@ class PhysicsOODGate:
         return inputs, active_len
 
     def _score_completion(self, prompt_len: int, scored_text: str) -> dict:
+        """
+        Single forward pass to compute NLL and predictive entropy
+        strictly on the unmasked generated tokens.
+        """
         full_inputs, L = self._preprocess_batch(scored_text)
         if L <= prompt_len + 2:
             return {"mean_nll": 99.0, "mean_entropy": 99.0, "routing_entropy": 99.0}
 
         logits = self.model(full_inputs, training=False)
+
+        # logits[0, t] predicts token_ids[0, t + 1]
         comp_logits = logits[0, prompt_len - 1 : L - 1, :]
         targets = full_inputs["token_ids"][0, prompt_len:L]
 
         log_probs = ops.log_softmax(comp_logits, axis=-1)
         probs = ops.exp(log_probs)
 
+        # Entropy per generated step: H = -sum(p * log p)
         entropies = -ops.sum(probs * log_probs, axis=-1)
+
+        # NLL of each generated token: -log p(target)
         idx = ops.arange(L - prompt_len, dtype="int32")
         target_tensor = ops.cast(targets, "int32")
         nlls = -log_probs[idx, target_tensor]
@@ -102,6 +112,7 @@ class PhysicsOODGate:
         nlls_np = ops.convert_to_numpy(nlls)
         ent_np = ops.convert_to_numpy(entropies)
 
+        # Tokens [0, 1] are <|Model|> and <|Think|>; tokens [2:10] are concept routing
         think_ent = ent_np[2 : min(10, len(ent_np))] if len(ent_np) > 2 else ent_np
 
         return {
@@ -117,6 +128,14 @@ class PhysicsOODGate:
         if any(tag in q for tag in self.control_tags):
             return {"accepted": False, "reason": "invalid_control_tag", "response": None}
 
+        # 0. Apply ASCII and ending punctuation normalization
+        normalized = unicodedata.normalize('NFKD', q)
+        ascii_text = normalized.encode('ascii', 'ignore').decode('ascii')
+        q = ascii_text.strip()
+        if q and not (q.endswith('.') or q.endswith('?')):
+            q = q + '?'
+
+        # 1. Pre-generation <unk> check on user query
         q_ids = ops.convert_to_numpy(self.tokenizer.tokenize(q)).astype("int32").ravel()
         if self.pad_id is not None:
             q_ids = q_ids[q_ids != self.pad_id]
@@ -128,8 +147,9 @@ class PhysicsOODGate:
             return {
                 "accepted": False,
                 "reason": f"oov_tokens (unk_ratio={unk_ratio:.2f})",
-                "response": "I can only answer questions related to my knowledge in physics.",}
+                "response": "I can only answer physics questions related to my training topics.",}
 
+        # 2. Generate response and assert format
         prompt = f"<|User|> {q} <|End|>"
         _, prompt_len = self._preprocess_batch(prompt)
 
@@ -137,7 +157,7 @@ class PhysicsOODGate:
             return {
                 "accepted": False,
                 "reason": "prompt_too_long",
-                "response": "Your question is too long for my context window.",}
+                "response": "Your question is too long for my 128-token context window.",}
 
         completion_text = self.model.generate(
             prompt,
@@ -157,6 +177,7 @@ class PhysicsOODGate:
                 "raw": completion_text if debug else None,
             }
 
+        # 3. Score completion confidence via a single forward pass
         scored_text = f"{prompt} {completion_text[: match.end()].strip()}"
         scores = self._score_completion(prompt_len, scored_text)
 
@@ -170,7 +191,7 @@ class PhysicsOODGate:
                 "accepted": False,
                 "reason": "low_confidence_ood",
                 "scores": scores if debug else None,
-                "response": "I am not confident enough to answer this question accurately, please reformulate.",}
+                "response": "This question appears outside my physics knowledge base.",}
 
         return {
             "accepted": True,
