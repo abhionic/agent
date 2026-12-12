@@ -1,7 +1,9 @@
 # Python 3.13
-jax
+# jax
 keras
 keras-hub
 kagglehub
+faster-whisper
+piper-tts
 # wikipedia
 # ddgs
