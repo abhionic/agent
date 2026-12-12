@@ -92,11 +92,17 @@ class PhysicsOODGate:
         return inputs, active_len
 
     def _score_completion(self, prompt_len: int, scored_text: str) -> dict:
+        """
+        Single forward pass on prompt + generated completion to score NLL and entropy
+        strictly on the unmasked tokens (<|Model|> <|Think|> ... <|/Answer|>).
+        """
         full_inputs, L = self._preprocess_batch(scored_text)
         if L <= prompt_len + 2:
             return {"mean_nll": 99.0, "mean_entropy": 99.0, "routing_entropy": 99.0}
 
         logits = self.model(full_inputs, training=False)
+
+        # logits[0, t] predicts token_ids[0, t + 1]
         comp_logits = logits[0, prompt_len - 1 : L - 1, :]
         targets = full_inputs["token_ids"][0, prompt_len:L]
 
@@ -108,13 +114,14 @@ class PhysicsOODGate:
         targets_np = ops.convert_to_numpy(targets).astype("int64")
         nlls_np = -log_probs_np[np.arange(len(targets_np)), targets_np]
 
+        # Tokens [0, 1] are <|Model|> and <|Think|>; tokens [2:10] are concept routing
         think_ent = ent_np[2 : min(10, len(ent_np))] if len(ent_np) > 2 else ent_np
 
         return {
             "mean_nll": float(np.mean(nlls_np)),
             "mean_entropy": float(np.mean(ent_np)),
             "routing_entropy": float(np.mean(think_ent)),}
-
+    
     def answer_or_reject(self, user_question: str, debug: bool = False) -> dict:
         q = user_question.strip()
         if not q:
