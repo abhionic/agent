@@ -100,22 +100,21 @@ class PhysicsOODGate:
         comp_logits = logits[0, prompt_len - 1 : L - 1, :]
         targets = full_inputs["token_ids"][0, prompt_len:L]
 
-        log_probs = ops.log_softmax(comp_logits, axis=-1)
-        probs = ops.exp(log_probs)
-        entropies = -ops.sum(probs * log_probs, axis=-1)
+        # Compute in NumPy so 2D indexing works identically on TensorFlow, JAX, and PyTorch
+        log_probs_np = ops.convert_to_numpy(ops.log_softmax(comp_logits, axis=-1)).astype("float32")
+        probs_np = np.exp(log_probs_np)
+        ent_np = -np.sum(np.where(probs_np > 0, probs_np * log_probs_np, 0.0), axis=-1)
 
-        idx = ops.arange(L - prompt_len, dtype="int32")
-        target_tensor = ops.cast(targets, "int32")
-        nlls = -log_probs[idx, target_tensor]
+        targets_np = ops.convert_to_numpy(targets).astype("int64")
+        nlls_np = -log_probs_np[np.arange(len(targets_np)), targets_np]
 
-        nlls_np = ops.convert_to_numpy(nlls)
-        ent_np = ops.convert_to_numpy(entropies)
         think_ent = ent_np[2 : min(10, len(ent_np))] if len(ent_np) > 2 else ent_np
 
         return {
             "mean_nll": float(np.mean(nlls_np)),
             "mean_entropy": float(np.mean(ent_np)),
-            "routing_entropy": float(np.mean(think_ent))}
+            "routing_entropy": float(np.mean(think_ent)),
+        }
 
     def answer_or_reject(self, user_question: str, debug: bool = False) -> dict:
         q = user_question.strip()
