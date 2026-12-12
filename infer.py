@@ -113,8 +113,7 @@ class PhysicsOODGate:
         return {
             "mean_nll": float(np.mean(nlls_np)),
             "mean_entropy": float(np.mean(ent_np)),
-            "routing_entropy": float(np.mean(think_ent)),
-        }
+            "routing_entropy": float(np.mean(think_ent)),}
 
     def answer_or_reject(self, user_question: str, debug: bool = False) -> dict:
         q = user_question.strip()
