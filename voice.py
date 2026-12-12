@@ -1,4 +1,5 @@
-%%writefile app.py
+# Abhishek Dutta, Copyright 2026, MIT License.
+
 import os; os.environ["KERAS_BACKEND"] = "tensorflow"
 import io; import re; import subprocess
 import sys; import unicodedata; import wave
