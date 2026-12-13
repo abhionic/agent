@@ -8,7 +8,6 @@ from pathlib import Path
 import kagglehub; import keras_hub as kh
 import keras; from keras import ops
 import numpy as np; import streamlit as st
-import tensorflow as tf
 from faster_whisper import WhisperModel
 
 try:
@@ -299,6 +298,12 @@ st.caption("Ask a university physics question by **voice** or **text**.")
 # Load cached engines (skip loading Keras gate if testing audio in bypass mode)
 voice_engine = load_voice_engine()
 gate = None if bypass_gate else load_gate()
+
+# Memory usage
+if os.path.exists("/proc/self/status"): 
+  with open("/proc/self/status") as f: 
+    mem = {k.strip(): v.strip() for line in f if ":" in line for k, v in [line.split(":", 1)]}
+  st.sidebar.caption(f"RAM now: {mem.get('VmRSS')} | Peak: {mem.get('VmHWM')}")
 
 # --- Render Chat History ---
 for idx, msg in enumerate(st.session_state.messages):
