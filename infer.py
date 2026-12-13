@@ -22,16 +22,13 @@ st.set_page_config(page_title="Nano Physics Voice Tutor", page_icon="⚛️", la
 
 class PhysicsOODGate:
     def __init__(
-        self,
-        model,
+        self, model,
         max_unk_ratio=0.05,
         max_mean_nll=0.10,        # ~exp(0.1) = 1.1 completion perplexity
         max_mean_entropy=0.50,    # average Shannon entropy (nats) over completion
         max_routing_entropy=0.75, # entropy on first 8 tokens inside <|Think|>
-        unk_token="<unk>",
-        pad_token="<pad>",
-        eos_token="<eos>",
-        end_tag="<|End|>",
+        unk_token="<unk>", pad_token="<pad>",
+        eos_token="<eos>", end_tag="<|End|>",
     ):
         assert model.preprocessor is not None, "Expected model.preprocessor to be attached."
         self.model = model
@@ -126,7 +123,6 @@ class PhysicsOODGate:
         q = user_question.strip()
         if not q:
             return {"accepted": False, "reason": "empty_query", "response": None}
-
         if any(tag in q for tag in self.control_tags):
             return {"accepted": False, "reason": "invalid_control_tag", "response": None}
 
@@ -160,8 +156,7 @@ class PhysicsOODGate:
         completion_text = self.model.generate(
             prompt, max_length=self.seq_len,
             stop_token_ids=self.stop_token_ids,
-            strip_prompt=True,
-        )
+            strip_prompt=True)
         if not isinstance(completion_text, str): completion_text = str(completion_text)
 
         match = self.format_re.search(completion_text)
@@ -228,9 +223,7 @@ class VoiceEngine:
             proc = subprocess.run(
                 ["ffmpeg", "-y", "-loglevel", "error", "-i", "pipe:0", "-f", "s16le",
                  "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", "pipe:1",],
-                input=wav_bytes,
-                capture_output=True,
-                check=True,)
+                input=wav_bytes, capture_output=True, check=True,)
             audio = np.frombuffer(proc.stdout, dtype="<i2").astype(np.float32) / 32768.0
 
         segments, _ = self.stt.transcribe(
@@ -371,8 +364,7 @@ if user_question:
             full_response = "".join(parts)
             spoken_text = (
                 f"{thought}. Therefore, {answer}"
-                if (speak_think and thought)
-                else answer)
+                if (speak_think and thought) else answer)
 
     reply_audio = None
     if enable_tts and spoken_text:
@@ -385,6 +377,5 @@ if user_question:
         {"role": "assistant",
          "content": full_response,
          "audio": reply_audio,
-         "scores": scores,}
-    )
+         "scores": scores,})
     st.rerun()
