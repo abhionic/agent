@@ -1,8 +1,6 @@
 # Abhishek Dutta, Copyright 2026, MIT License.
 
-import os; os.environ['OMP_NUM_THREADS'] = '1' # cut RAM
-os.environ['MKL_NUM_THREADS'] = '1'; os.environ['OPENBLAS_NUM_THREADS'] = '1'
-os.environ["KERAS_BACKEND"] = "tensorflow"
+import os; os.environ["KERAS_BACKEND"] = "tensorflow"
 import io; import re; import subprocess
 import sys; import unicodedata; import wave
 from pathlib import Path
