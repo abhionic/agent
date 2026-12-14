@@ -1,8 +1,6 @@
 # Abhishek Dutta, Copyright 2026, MIT License.
 
-import os; os.environ['OMP_NUM_THREADS'] = '1' # cut RAM
-os.environ['MKL_NUM_THREADS'] = '1'; os.environ['OPENBLAS_NUM_THREADS'] = '1'
-import json; from pathlib import Path
+import os; import json; from pathlib import Path
 import io; import re; import subprocess; import kagglehub
 import sys; import unicodedata; import wave
 import numpy as np; import streamlit as st
