@@ -1,6 +1,8 @@
 # Abhishek Dutta, Copyright 2026, MIT License.
 
-import os; import json; from pathlib import Path
+import os; os.environ['OMP_NUM_THREADS'] = '1' # cut RAM
+os.environ['MKL_NUM_THREADS'] = '1'; os.environ['OPENBLAS_NUM_THREADS'] = '1'
+import json; from pathlib import Path
 import io; import re; import subprocess; import kagglehub
 import sys; import unicodedata; import wave
 import numpy as np; import streamlit as st
@@ -261,8 +263,7 @@ class VoiceEngine:
         self.voice_dir = Path(voice_dir)
         self.voice_dir.mkdir(parents=True, exist_ok=True)
 
-        self.stt = WhisperModel(whisper_size, device="cpu", compute_type="int8", 
-                                cpu_threads=2, num_workers=1)
+        self.stt = WhisperModel(whisper_size, device="cpu", compute_type="int8")
 
         onnx_path = self.voice_dir / f"{piper_voice}.onnx"
         json_path = self.voice_dir / f"{piper_voice}.onnx.json"
@@ -419,7 +420,6 @@ if user_question:
                 f"{thought}. Therefore, {answer}"
                 if (speak_think and thought) else answer)
     
-    for m in st.session_state.messages[:-1]: m["audio"] = None
     reply_audio = None
     if enable_tts and spoken_text:
         with st.spinner("Synthesizing speech..."):
