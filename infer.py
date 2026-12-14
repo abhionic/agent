@@ -1,14 +1,11 @@
 # Abhishek Dutta, Copyright 2026, MIT License.
 
-import os; os.environ["KERAS_BACKEND"] = "tensorflow"
-import io; import re; import subprocess
+import os; import json; from pathlib import Path
+import io; import re; import subprocess; import kagglehub
 import sys; import unicodedata; import wave
-from pathlib import Path
-
-import kagglehub; import keras_hub as kh
-import keras; from keras import ops
 import numpy as np; import streamlit as st
 from faster_whisper import WhisperModel
+from ai_edge_litert.compiled_model import CompiledModel, HardwareAccelerator
 
 try:
     from piper_tts import PiperVoice, SynthesisConfig
@@ -19,105 +16,136 @@ except ImportError:
 
 st.set_page_config(page_title="Nano Physics Voice Tutor", page_icon="⚛️", layout="centered")
 
-class PhysicsOODGate:
+# word piece tokenizer class
+class PureWordPieceTokenizer:
+    """Dependency-free WordPiece tokenizer matching keras_hub.tokenizers.WordPieceTokenizer."""
+
+    def __init__(self, vocab_path: str | Path, config: dict):
+        self.vocab = Path(vocab_path).read_text(encoding="utf-8").splitlines()
+        self.token_to_id_map = {tok: i for i, tok in enumerate(self.vocab)}
+        self.lowercase = config.get("lowercase", False)
+        self.strip_accents = config.get("strip_accents", False)
+        self.suffix = config.get("suffix_indicator", "##")
+        self.unk_id = int(config["unk_id"])
+        self.pad_id = int(config["pad_id"])
+
+        specials = sorted(config.get("special_tokens", []), key=len, reverse=True)
+        self.special_set = set(specials)
+        self.special_re = (
+            re.compile("(" + "|".join(re.escape(t) for t in specials) + ")")
+            if specials else None)
+
+    @staticmethod
+    def _is_punctuation(ch: str) -> bool:
+        cp = ord(ch)
+        if (33 <= cp <= 47) or (58 <= cp <= 64) or (91 <= cp <= 96) or (123 <= cp <= 126):
+            return True
+        return unicodedata.category(ch).startswith("P")
+
+    def _basic_tokenize(self, text: str) -> list[str]:
+        if self.strip_accents:
+            text = "".join(
+                ch for ch in unicodedata.normalize("NFD", text)
+                if unicodedata.category(ch) != "Mn")
+        if self.lowercase: text = text.lower()
+
+        tokens = []
+        for word in text.strip().split():
+            cur = []
+            for ch in word:
+                if self._is_punctuation(ch):
+                    if cur:
+                        tokens.append("".join(cur)); cur = []
+                    tokens.append(ch)
+                else: cur.append(ch)
+            if cur: tokens.append("".join(cur))
+        return tokens
+
+    def _wordpiece_word(self, word: str, max_chars: int = 100) -> list[int]:
+        if len(word) > max_chars: return [self.unk_id]
+        ids = []; start = 0; n = len(word)
+        while start < n:
+            end = n; found = None
+            while start < end:
+                piece = word[start:end] if start == 0 else self.suffix + word[start:end]
+                if piece in self.token_to_id_map:
+                    found = self.token_to_id_map[piece]; break
+                end -= 1
+            if found is None: return [self.unk_id]
+            ids.append(found); start = end
+        return ids
+
+    def encode(self, text: str) -> list[int]:
+        ids = []
+        chunks = self.special_re.split(text) if self.special_re else [text]
+        for chunk in chunks:
+            if not chunk: continue
+            if chunk in self.special_set:
+                ids.append(self.token_to_id_map[chunk])
+            else:
+                for word in self._basic_tokenize(chunk):
+                    ids.extend(self._wordpiece_word(word))
+        return ids
+
+    def decode(self, ids: list[int]) -> str:
+        toks = [self.vocab[i] for i in ids if 0 <= i < len(self.vocab) and i != self.pad_id]
+        text = " ".join(toks)
+        text = text.replace(f" {self.suffix}", "")
+        # Tidy spacing before common punctuation
+        text = re.sub(r"\s+([.,!?;:])", r"\1", text)
+        return text.strip()
+
+# LiteRT inference gate class
+class LiteRTPhysicsOODGate:
+    """Drop-in replacement for PhysicsOODGate backed by LiteRT CompiledModel."""
     def __init__(
-        self, model,
+        self,
+        bundle_dir: str | Path = "litert",
         max_unk_ratio=0.05,
-        max_mean_nll=0.10,        # ~exp(0.1) = 1.1 completion perplexity
-        max_mean_entropy=0.50,    # average Shannon entropy (nats) over completion
-        max_routing_entropy=0.75, # entropy on first 8 tokens inside <|Think|>
-        unk_token="<unk>", pad_token="<pad>",
-        eos_token="<eos>", end_tag="<|End|>",
+        max_mean_nll=0.10,
+        max_mean_entropy=0.50,
+        max_routing_entropy=0.75,
     ):
-        assert model.preprocessor is not None, "Expected model.preprocessor to be attached."
-        self.model = model
-        self.preprocessor = model.preprocessor
-        self.tokenizer = model.preprocessor.tokenizer
-        self.seq_len = model.preprocessor.sequence_length
+        bundle = Path(bundle_dir)
+        self.config = json.loads((bundle / "tokenizer_config.json").read_text(encoding="utf-8"))
+        self.tokenizer = PureWordPieceTokenizer(bundle / "vocab.txt", self.config)
+
+        self.seq_len = int(self.config["seq_len"])
+        self.vocab_size = int(self.config["vocab_size"])
+        self.pad_id = int(self.config["pad_id"])
+        self.unk_id = int(self.config["unk_id"])
+        self.end_answer_id = int(self.config["end_answer_id"])
+        self.stop_ids = {int(self.config["eos_id"]), int(self.config["end_tag_id"])}
 
         self.max_unk_ratio = max_unk_ratio
         self.max_mean_nll = max_mean_nll
         self.max_mean_entropy = max_mean_entropy
         self.max_routing_entropy = max_routing_entropy
 
-        self.vocab = set(self.tokenizer.get_vocabulary())
-
-        self.unk_id = self._safe_token_to_id(unk_token)
-        if self.unk_id is None:
-            oov = getattr(self.tokenizer, "oov_token", None)
-            self.unk_id = self._safe_token_to_id(oov) if oov else None
-
-        self.pad_id = getattr(self.tokenizer, "pad_token_id", None)
-        if self.pad_id is None:
-            self.pad_id = self._safe_token_to_id(pad_token)
-
-        stop_ids = []
-        for candidate in (
-            getattr(self.tokenizer, "end_token_id", None),
-            self._safe_token_to_id(eos_token),
-            self._safe_token_to_id(end_tag),
-        ):
-            if candidate is not None and candidate not in stop_ids:
-                stop_ids.append(int(candidate))
-        self.stop_token_ids = tuple(stop_ids) if stop_ids else "auto"
-
-        self.control_tags = (
-            "<|User|>", "<|Model|>", "<|Think|>", "<|/Think|>",
-            "<|Answer|>", "<|/Answer|>", "<|End|>")
-
+        self.control_tags = tuple(self.config.get("special_tokens", []))
         self.format_re = re.compile(
             r"^\s*<\|Model\|>\s*<\|Think\|>(.*?)<\|/Think\|>\s*<\|Answer\|>(.*?)<\|/Answer\|>",
-            re.DOTALL)
+            re.DOTALL,)
 
-    def _safe_token_to_id(self, token: str):
-        if token and token in self.vocab:
-            return int(self.tokenizer.token_to_id(token))
-        return None
+        # Load quantized LiteRT model on CPU (XNNPACK) and preallocate I/O buffers once
+        model_path = bundle / "model.tflite"
+        self.model = CompiledModel.from_file(str(model_path), HardwareAccelerator.CPU)
+        self.input_buffers = self.model.create_input_buffers(0)
+        self.output_buffers = self.model.create_output_buffers(0)
 
-    def _preprocess_batch(self, text: str) -> tuple[dict, int]:
-        inputs = self.preprocessor.generate_preprocess([text])
-        token_ids = inputs["token_ids"]
-        padding_mask = inputs["padding_mask"]
+        # Resolve input buffer order robustly from signature metadata
+        sigs = self.model.get_signature_list()
+        sig_inputs = next(iter(sigs.values()))["inputs"]
+        self.ids_idx = next((i for i, n in enumerate(sig_inputs) if "token" in n), 0)
+        self.mask_idx = next((i for i, n in enumerate(sig_inputs) if "mask" in n), 1)
 
-        if len(ops.shape(token_ids)) == 1:
-            token_ids = ops.expand_dims(token_ids, axis=0)
-            padding_mask = ops.expand_dims(padding_mask, axis=0)
-            inputs = {"token_ids": token_ids, "padding_mask": padding_mask}
+    def _forward(self, token_ids: np.ndarray, padding_mask: np.ndarray) -> np.ndarray:
+        self.input_buffers[self.ids_idx].write(token_ids)
+        self.input_buffers[self.mask_idx].write(padding_mask)
+        self.model.run_by_index(0, self.input_buffers, self.output_buffers)
+        flat = self.output_buffers[0].read(self.seq_len * self.vocab_size, np.float32)
+        return flat.reshape(self.seq_len, self.vocab_size)
 
-        active_len = int(np.sum(ops.convert_to_numpy(padding_mask[0]).astype("bool")))
-        return inputs, active_len
-
-    def _score_completion(self, prompt_len: int, scored_text: str) -> dict:
-        """
-        Single forward pass on prompt + generated completion to score NLL and entropy
-        strictly on the unmasked tokens (<|Model|> <|Think|> ... <|/Answer|>).
-        """
-        full_inputs, L = self._preprocess_batch(scored_text)
-        if L <= prompt_len + 2:
-            return {"mean_nll": 99.0, "mean_entropy": 99.0, "routing_entropy": 99.0}
-
-        logits = self.model(full_inputs, training=False)
-
-        # logits[0, t] predicts token_ids[0, t + 1]
-        comp_logits = logits[0, prompt_len - 1 : L - 1, :]
-        targets = full_inputs["token_ids"][0, prompt_len:L]
-
-        # Compute in NumPy so 2D indexing works identically on TensorFlow, JAX, and PyTorch
-        log_probs_np = ops.convert_to_numpy(ops.log_softmax(comp_logits, axis=-1)).astype("float32")
-        probs_np = np.exp(log_probs_np)
-        ent_np = -np.sum(np.where(probs_np > 0, probs_np * log_probs_np, 0.0), axis=-1)
-
-        targets_np = ops.convert_to_numpy(targets).astype("int64")
-        nlls_np = -log_probs_np[np.arange(len(targets_np)), targets_np]
-
-        # Tokens [0, 1] are <|Model|> and <|Think|>; tokens [2:10] are concept routing
-        think_ent = ent_np[2 : min(10, len(ent_np))] if len(ent_np) > 2 else ent_np
-
-        return {
-            "mean_nll": float(np.mean(nlls_np)),
-            "mean_entropy": float(np.mean(ent_np)),
-            "routing_entropy": float(np.mean(think_ent)),}
-    
     def answer_or_reject(self, user_question: str, debug: bool = False) -> dict:
         q = user_question.strip()
         if not q:
@@ -125,49 +153,84 @@ class PhysicsOODGate:
         if any(tag in q for tag in self.control_tags):
             return {"accepted": False, "reason": "invalid_control_tag", "response": None}
 
-        # ASCII and ending punctuation normalization
-        normalized = unicodedata.normalize("NFKD", q)
-        q = normalized.encode("ascii", "ignore").decode("ascii").strip()
+        # ASCII & trailing punctuation normalization
+        q = unicodedata.normalize("NFKD", q).encode("ascii", "ignore").decode("ascii").strip()
         if q and not (q.endswith(".") or q.endswith("?")): q = q + "?"
 
-        # Pre-generation <unk> check
-        q_ids = ops.convert_to_numpy(self.tokenizer.tokenize(q)).astype("int32").ravel()
-        if self.pad_id is not None: q_ids = q_ids[q_ids != self.pad_id]
-        if len(q_ids) == 0:
+        # 1. Pre-generation <unk> check
+        q_ids = self.tokenizer.encode(q)
+        if not q_ids:
             return {"accepted": False, "reason": "empty_tokens", "response": None}
 
-        unk_ratio = float(np.mean(q_ids == self.unk_id)) if self.unk_id is not None else 0.0
+        unk_ratio = float(np.mean([tid == self.unk_id for tid in q_ids]))
         if unk_ratio > self.max_unk_ratio:
             return {
                 "accepted": False,
                 "reason": f"oov_tokens (unk_ratio={unk_ratio:.2f})",
-                "response": "I can only answer physics questions related to my training topics."}
+                "response": "I can only answer physics questions related to my training topics.",}
 
+        # 2. Prepare static [1, seq_len] buffers
         prompt = f"<|User|> {q} <|End|>"
-        _, prompt_len = self._preprocess_batch(prompt)
+        prompt_ids = self.tokenizer.encode(prompt)
+        prompt_len = len(prompt_ids)
 
         if prompt_len >= self.seq_len - 100:
             return {
                 "accepted": False,
                 "reason": "prompt_too_long",
-                "response": "Your question is too long for my context window."}
+                "response": "Your question is too long for my 128-token context window.",}
 
-        completion_text = self.model.generate(
-            prompt, max_length=self.seq_len,
-            stop_token_ids=self.stop_token_ids,
-            strip_prompt=True)
-        if not isinstance(completion_text, str): completion_text = str(completion_text)
+        token_ids = np.full((1, self.seq_len), self.pad_id, dtype=np.int32)
+        padding_mask = np.zeros((1, self.seq_len), dtype=np.int32)
+        token_ids[0, :prompt_len] = prompt_ids
+        padding_mask[0, :prompt_len] = 1
 
+        # 3. Greedy decoding + inline NLL/entropy scoring (single pass per step)
+        gen_ids = []; step_nlls = []; step_entropies = []
+
+        for pos in range(prompt_len, self.seq_len):
+            logits = self._forward(token_ids, padding_mask)[pos - 1]
+
+            shifted = logits - np.max(logits)
+            log_probs = shifted - np.log(np.sum(np.exp(shifted)))
+            probs = np.exp(log_probs)
+
+            next_id = int(np.argmax(logits))
+            if next_id in self.stop_ids: break
+
+            entropy = float(-np.sum(np.where(probs > 0.0, probs * log_probs, 0.0)))
+            nll = float(-log_probs[next_id])
+
+            gen_ids.append(next_id)
+            step_nlls.append(nll)
+            step_entropies.append(entropy)
+
+            token_ids[0, pos] = next_id
+            padding_mask[0, pos] = 1
+
+            # Early exit right after <|/Answer|> (saves unnecessary extra steps)
+            if next_id == self.end_answer_id: break
+
+        completion_text = self.tokenizer.decode(gen_ids)
         match = self.format_re.search(completion_text)
         if not match:
             return {
                 "accepted": False,
                 "reason": "malformed_format",
                 "response": "I am not confident enough to answer this question accurately.",
-                "raw": completion_text if debug else None}
+                "raw": completion_text if debug else None,}
 
-        scored_text = f"{prompt} {completion_text[: match.end()].strip()}"
-        scores = self._score_completion(prompt_len, scored_text)
+        # 4. Compute OOD confidence scores over <|Model|> ... <|/Answer|>
+        if len(step_nlls) <= 2:
+            scores = {"mean_nll": 99.0, "mean_entropy": 99.0, "routing_entropy": 99.0}
+        else:
+            ent_arr = np.asarray(step_entropies, dtype=np.float32)
+            # Tokens [0, 1] are <|Model|> and <|Think|>; tokens [2:10] are concept routing
+            think_ent = ent_arr[2 : min(10, len(ent_arr))]
+            scores = {
+                "mean_nll": float(np.mean(step_nlls)),
+                "mean_entropy": float(np.mean(ent_arr)),
+                "routing_entropy": float(np.mean(think_ent)),}
 
         is_in_domain = (
             scores["mean_nll"] <= self.max_mean_nll
@@ -179,14 +242,16 @@ class PhysicsOODGate:
                 "accepted": False,
                 "reason": "low_confidence_ood",
                 "scores": scores if debug else None,
-                "response": "This question appears outside my physics knowledge base."}
+                "response": "This question appears outside my physics knowledge base.",}
 
         return {
-            "accepted": True, "reason": "ok",
+            "accepted": True,
+            "reason": "ok",
             "think": match.group(1).strip(),
             "answer": match.group(2).strip(),
-            "scores": scores if debug else None}
+            "scores": scores if debug else None,}
 
+# voice engine class
 class VoiceEngine:
     def __init__(
         self, whisper_size="base.en",
@@ -223,6 +288,7 @@ class VoiceEngine:
                 ["ffmpeg", "-y", "-loglevel", "error", "-i", "pipe:0", "-f", "s16le",
                  "-acodec", "pcm_s16le", "-ar", "16000", "-ac", "1", "pipe:1",],
                 input=wav_bytes, capture_output=True, check=True,)
+
             audio = np.frombuffer(proc.stdout, dtype="<i2").astype(np.float32) / 32768.0
 
         segments, _ = self.stt.transcribe(
@@ -254,30 +320,17 @@ def load_gate():
       os.environ["KAGGLE_USERNAME"] = st.secrets["kaggle_username"]
       os.environ["KAGGLE_KEY"] = st.secrets["kaggle_key"]
     except Exception: pass
-    handle = "abhionic/agent/keras/50m"
-    path = kagglehub.model_download(handle)
-    model = keras.saving.load_model(f"{path}/model.keras", compile=False)
-    model.compile(sampler=kh.samplers.GreedySampler())
-
-    tok = model.preprocessor.tokenizer
-    tok.start_token_id = None
-    tok.end_token_id = tok.token_to_id("<eos>")
-    tok.pad_token_id = tok.token_to_id("<pad>")
-    tok.start_of_image_token_id = None
-
-    return PhysicsOODGate(model)
+    bundle_dir = kagglehub.model_download("abhionic/agent/tfLite/50m")
+    return LiteRTPhysicsOODGate(bundle_dir)
 
 @st.cache_resource(show_spinner="Loading Whisper STT & Piper TTS...")
 def load_voice_engine():
-          return VoiceEngine(whisper_size="tiny.en", piper_voice="en_US-kristin-medium")
+    return VoiceEngine(whisper_size="tiny.en", piper_voice="en_US-kristin-medium")
 
 # --- Session State ---
-if "messages" not in st.session_state:
-    st.session_state.messages = []
-if "mic_key" not in st.session_state:
-    st.session_state.mic_key = 0
-if "should_autoplay" not in st.session_state:
-    st.session_state.should_autoplay = False
+if "messages" not in st.session_state: st.session_state.messages = []
+if "mic_key" not in st.session_state: st.session_state.mic_key = 0
+if "should_autoplay" not in st.session_state: st.session_state.should_autoplay = False
 
 # --- Sidebar Controls ---
 with st.sidebar:
@@ -289,8 +342,7 @@ with st.sidebar:
     show_scores = st.toggle("Show OOD debug scores", value=True)
     if st.button("Clear chat"):
         st.session_state.messages = []
-        st.session_state.should_autoplay = False
-        st.rerun()
+        st.session_state.should_autoplay = False; st.rerun()
 
 st.title("⚛️ Nano Physics Tutor")
 st.caption("Ask a university physics question by **voice** or **text**.")
@@ -300,8 +352,8 @@ voice_engine = load_voice_engine()
 gate = None if bypass_gate else load_gate()
 
 # Memory usage
-if os.path.exists("/proc/self/status"): 
-  with open("/proc/self/status") as f: 
+if os.path.exists("/proc/self/status"):
+  with open("/proc/self/status") as f:
     mem = {k.strip(): v.strip() for line in f if ":" in line for k, v in [line.split(":", 1)]}
   st.sidebar.caption(f"RAM now: {mem.get('VmRSS')} | Peak: {mem.get('VmHWM')}")
 
@@ -326,8 +378,7 @@ st.session_state.should_autoplay = False
 # --- Inputs: Voice + Text ---
 audio_value = st.audio_input(
     "Ask by voice (click mic to record, click stop to send)",
-    sample_rate=16000,
-    key=f"mic_{st.session_state.mic_key}")
+    sample_rate=16000, key=f"mic_{st.session_state.mic_key}")
 text_prompt = st.chat_input("Or type a physics question...")
 
 user_question = None
@@ -337,8 +388,7 @@ if audio_value is not None:
     # Rotate widget key so mic resets cleanly after processing
     st.session_state.mic_key += 1
     if not user_question:
-        st.warning("No speech detected. Please try recording again.")
-        st.rerun()
+        st.warning("No speech detected. Please try recording again."); st.rerun()
 elif text_prompt: user_question = text_prompt.strip()
 
 # --- Inference + TTS ---
@@ -360,12 +410,9 @@ if user_question:
             spoken_text = msg_text
         else:
             thought = res.get("think", "").strip()
-            answer = res.get("answer", "").strip()
-            parts = []
-            if thought:
-                parts.append(f"**Thought:** {thought}  ")
-            if answer:
-                parts.append(f"\n**Answer:** {answer}")
+            answer = res.get("answer", "").strip(); parts = []
+            if thought: parts.append(f"**Thought:** {thought}  ")
+            if answer: parts.append(f"\n**Answer:** {answer}")
             full_response = "".join(parts)
             spoken_text = (
                 f"{thought}. Therefore, {answer}"
@@ -379,8 +426,6 @@ if user_question:
         st.session_state.should_autoplay = True
 
     st.session_state.messages.append(
-        {"role": "assistant",
-         "content": full_response,
-         "audio": reply_audio,
-         "scores": scores,})
+        {"role": "assistant", "content": full_response,
+         "audio": reply_audio, "scores": scores})
     st.rerun()
